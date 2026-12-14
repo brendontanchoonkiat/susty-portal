@@ -143,6 +143,12 @@ async function sendDutyReminders(bot) {
     .select('*')
     .in('date', [fmt(in5Days), fmt(in1Day)]);
 
+  // A weekend 5 days out with no roster rows means nobody will get a
+  // reminder for it (this is what silently happened for December 2026,
+  // when that month's roster was never entered). Warn the TLs instead of
+  // returning quietly.
+  await warnMissingRoster(bot, supa, in5Days, slots || []);
+
   if (!slots?.length) return;
 
   const sentLog = []; // { memberName, daysUntil, date, session } — for the CC digest below
@@ -178,6 +184,33 @@ async function sendDutyReminders(bot) {
   }
 
   await ccDutyReminders(bot, sentLog);
+}
+
+// DMs REMINDER_CC_NAMES when the date 5 days out is a Sat/Sun with no
+// roster_slots row. Fires once per date (only on the day it is exactly 5
+// days away), so it doesn't repeat daily.
+async function warnMissingRoster(bot, supa, targetDate, slots) {
+  const iso = targetDate.toISOString().split('T')[0];
+  const dow = new Date(iso + 'T00:00:00Z').getUTCDay();
+  if (dow !== 0 && dow !== 6) return;
+  if (slots.some(s => s.date === iso)) return;
+
+  const msg =
+    `⚠️ <b>No roster for ${iso}</b>\n\n` +
+    `That ${dow === 6 ? 'Saturday' : 'Sunday'} is 5 days away but has no entry in the roster, ` +
+    `so no serving reminders will go out for it. Add the team in the portal roster to fix this.`;
+  console.warn(`[Reminders] No roster_slots row for weekend ${iso}`);
+
+  for (const ccName of REMINDER_CC_NAMES) {
+    const { data: cc } = await supa.from('members').select('telegram_id').ilike('name', ccName).single();
+    if (!cc?.telegram_id) continue;
+    try {
+      await bot.api.sendMessage(cc.telegram_id, msg, { parse_mode: 'HTML' });
+    } catch (err) {
+      console.warn(`[Reminders] Missing-roster warning to ${ccName} failed:`, err.message);
+    }
+    await new Promise(r => setTimeout(r, 200));
+  }
 }
 
 function fiveDayMsg(slot, name) {

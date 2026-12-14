@@ -330,7 +330,10 @@ app.listen(PORT, () => {
     // covers both Aug and Sep from any date in between). Safe to leave this
     // block in after it fires — it only ever schedules once per process
     // start, and Railway restarts don't replay past setTimeouts.
-    try {
+    // Now opt-in: this block used to run on EVERY process start (each deploy
+    // or Railway restart re-posted the roster to the group at the next 9am).
+    // Set ONE_OFF_ROSTER_BROADCAST=true for a single deploy to use it.
+    if (process.env.ONE_OFF_ROSTER_BROADCAST === 'true') try {
       const { broadcastRosterNow } = require('./bot/index');
       const now = new Date();
       const nowUTC = now.getTime();
