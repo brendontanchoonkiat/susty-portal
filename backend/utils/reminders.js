@@ -13,6 +13,96 @@ const { InlineKeyboard } = require('grammy');
 const db = require('./supabase');
 const commsNotify = require('./commsNotify');
 
+// ─── Reliable Telegram sends (added 15 Dec 2026) ─────────────────────────────
+// On 15 Dec 2026 Brendon's 5-day reminder failed with "Network request for
+// 'sendMessage' failed" (a one-off network blip on the first send of the day)
+// and was never retried. Every send in this file now goes through
+// sendWithRetry: transient failures (network errors, 429 rate limits, 5xx)
+// are retried with backoff; permanent ones (400 chat not found, 403 bot
+// blocked) are not, since retrying can't fix them.
+const RETRY_DELAYS_MS = [2000, 5000, 15000];
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+function isPermanentTelegramError(err) {
+  const code = err && err.error_code;
+  return code === 400 || code === 403;
+}
+
+async function sendWithRetry(fn, label) {
+  let lastErr;
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (isPermanentTelegramError(err) || attempt === RETRY_DELAYS_MS.length) break;
+      let wait = RETRY_DELAYS_MS[attempt];
+      const retryAfter = err && err.parameters && err.parameters.retry_after;
+      if (retryAfter) wait = Math.max(wait, retryAfter * 1000);
+      console.warn(`[Reminders] ${label} failed (attempt ${attempt + 1}): ${err.message}. Retrying in ${Math.round(wait / 1000)}s`);
+      await sleep(wait);
+    }
+  }
+  throw lastErr;
+}
+
+// Drop-in for bot.api with retries on sendMessage/sendPhoto.
+function reliable(bot) {
+  return {
+    sendMessage: (...args) => sendWithRetry(() => bot.api.sendMessage(...args), `sendMessage to ${args[0]}`),
+    sendPhoto:   (...args) => sendWithRetry(() => bot.api.sendPhoto(...args),   `sendPhoto to ${args[0]}`),
+  };
+}
+
+// Looks up a member by exact (case-insensitive) name. Returns
+// { member } or { problem } — never guesses between duplicates.
+async function findMember(supa, name) {
+  const { data, error } = await supa.from('members')
+    .select('name, telegram_id, remind_on')
+    .ilike('name', name)
+    .limit(2);
+  if (error) return { problem: `lookup failed (${error.message})` };
+  if (!data || !data.length) return { problem: 'no bot member with this name (not registered, or name spelt differently)' };
+  if (data.length > 1) return { problem: 'more than one bot member has this name' };
+  if (!data[0].telegram_id) return { problem: 'member has no Telegram chat ID' };
+  return { member: data[0] };
+}
+
+async function getSetting(supa, key) {
+  const { data } = await supa.from('bot_settings').select('value').eq('key', key).maybeSingle();
+  return data ? data.value : null;
+}
+
+async function setSetting(supa, key, value) {
+  const { error } = await supa.from('bot_settings')
+    .upsert({ key, value: String(value), updated_at: new Date().toISOString() }, { onConflict: 'key' });
+  if (error) console.warn(`[Reminders] Could not save setting ${key}:`, error.message);
+}
+
+async function getCcIds(supa) {
+  const out = [];
+  for (const ccName of REMINDER_CC_NAMES) {
+    const { member } = await findMember(supa, ccName);
+    if (member) out.push({ name: ccName, telegram_id: member.telegram_id });
+    else console.warn(`[Reminders] CC recipient ${ccName} can't be messaged`);
+  }
+  return out;
+}
+
+async function sendToCc(bot, supa, msg, label) {
+  for (const cc of await getCcIds(supa)) {
+    try {
+      await reliable(bot).sendMessage(cc.telegram_id, msg, { parse_mode: 'HTML' });
+      console.log(`[Reminders] Sent ${label} to ${cc.name}`);
+    } catch (err) {
+      console.error(`[Reminders] ${label} to ${cc.name} failed:`, err.message);
+    }
+    await sleep(200);
+  }
+}
+
+const escapeHtml = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
 /**
  * Start reminder cron. Fires daily at 09:00 SGT (01:00 UTC).
  * @param {import('grammy').Bot} bot
@@ -21,13 +111,17 @@ function startReminderCron(bot) {
   if (!cron) return;
 
   // Daily at 01:00 UTC (09:00 SGT)
-  cron.schedule('0 1 * * *', async () => {
-    console.log('[Reminders] Running daily duty check...');
-    await sendDutyReminders(bot);
-    await sendBirthdayReminders(bot);
-    await sendCommsReminders(bot);
-    await sendAvailabilityReminders(bot);
-  }, { timezone: 'UTC' });
+  cron.schedule('0 1 * * *', () => runDailyJobs(bot, 'schedule').catch(err =>
+    console.error('[Reminders] Daily run failed:', err.message)), { timezone: 'UTC' });
+
+  // Catch-up: if the bot was down or restarting at 01:00 UTC, the daily run
+  // is missed entirely. Twice an hour between 09:15 and 21:45 SGT, run it if
+  // it hasn't run yet today. runDailyJobs records the date, so it never
+  // runs twice in one day.
+  cron.schedule('15,45 1-13 * * *', () => runDailyJobs(bot, 'catch-up').catch(err =>
+    console.error('[Reminders] Catch-up run failed:', err.message)), { timezone: 'UTC' });
+
+  initLastRun().catch(err => console.warn('[Reminders] initLastRun failed:', err.message));
 
   // Every 5 minutes — checks for comms posts whose TL-scheduled "time to
   // post" has arrived. Much finer-grained than the daily digest above,
@@ -35,6 +129,113 @@ function startReminderCron(bot) {
   cron.schedule('*/5 * * * *', () => checkScheduledCommsPosts(bot));
 
   console.log('[Reminders] Cron scheduled: daily at 09:00 SGT, comms schedule check every 5 min');
+}
+
+
+const LAST_RUN_KEY    = 'daily_reminders_last_run';
+const LAST_RESULT_KEY = 'daily_reminders_last_result';
+const utcDay = (d = new Date()) => d.toISOString().split('T')[0];
+
+// First start with this code: mark today as already run if 01:00 UTC has
+// passed (the old code ran it), so deploying doesn't send a second round.
+async function initLastRun() {
+  const supa = db.getClient();
+  if (!supa) return;
+  if (await getSetting(supa, LAST_RUN_KEY)) return;
+  const now = new Date();
+  const ranToday = now.getUTCHours() >= 1;
+  const day = ranToday ? utcDay(now) : utcDay(new Date(now.getTime() - 86400000));
+  await setSetting(supa, LAST_RUN_KEY, day);
+  console.log(`[Reminders] Initialised ${LAST_RUN_KEY}=${day}`);
+}
+
+async function runDailyJobs(bot, trigger) {
+  const supa = db.getClient();
+  if (!supa) return;
+  const today = utcDay();
+  if ((await getSetting(supa, LAST_RUN_KEY)) === today) return;
+  await setSetting(supa, LAST_RUN_KEY, today); // claim the day before sending
+
+  console.log(`[Reminders] Running daily duty check... (${trigger})`);
+  const crashed = [];
+  let duty = { sent: 0, problems: [] };
+  try { duty = await sendDutyReminders(bot); }
+  catch (err) { crashed.push(`duty reminders: ${err.message}`); console.error('[Reminders] Duty reminders crashed:', err); }
+
+  // Each job is isolated so one crash can't skip the rest.
+  for (const [name, fn] of [
+    ['birthday reminders',     sendBirthdayReminders],
+    ['comms reminders',        sendCommsReminders],
+    ['availability reminders', sendAvailabilityReminders],
+    ['duty health check',      runDutyHealthCheck],
+  ]) {
+    try { await fn(bot); }
+    catch (err) { crashed.push(`${name}: ${err.message}`); console.error(`[Reminders] ${name} crashed:`, err); }
+  }
+
+  const failedNames = duty.problems.map(p => p.memberName);
+  console.log(`[Reminders] SUMMARY date=${today} trigger=${trigger} sent=${duty.sent} failed=${failedNames.length} crashed=${crashed.length}`);
+  await setSetting(supa, LAST_RESULT_KEY, JSON.stringify({
+    date: today, ranAt: new Date().toISOString(), trigger,
+    sent: duty.sent, failed: failedNames, crashed,
+  }));
+
+  if (crashed.length) {
+    await sendToCc(bot, supa,
+      `🚨 <b>Bot daily job error</b>\n\nPart of today's 9am run crashed, so some reminders may not have gone out:\n` +
+      crashed.map(c => `  • ${escapeHtml(c)}`).join('\n'),
+      'crash alert');
+  }
+}
+
+// Daily look 14 days ahead: every Sat/Sun has a roster entry with a team,
+// and every rostered name is a bot member the bot can message. Only DMs the
+// CC list when something is wrong.
+const HEALTH_LOOKAHEAD_DAYS = 14;
+
+async function runDutyHealthCheck(bot) {
+  const supa = db.getClient();
+  if (!supa) return;
+
+  const days = [];
+  for (let i = 1; i <= HEALTH_LOOKAHEAD_DAYS; i++) days.push(utcDay(new Date(Date.now() + i * 86400000)));
+  const { data: slots, error } = await supa.from('roster_slots')
+    .select('date, session, team').gte('date', days[0]).lte('date', days[days.length - 1]).order('date');
+  if (error) throw new Error(`roster read failed: ${error.message}`);
+
+  const issues = [];
+  for (const d of days) {
+    const dow = new Date(d + 'T00:00:00Z').getUTCDay();
+    if ((dow === 0 || dow === 6) && !(slots || []).some(s => s.date === d)) {
+      issues.push(`${d} (${dow === 6 ? 'Sat' : 'Sun'}): no roster entry`);
+    }
+  }
+
+  const checked = {};
+  for (const slot of slots || []) {
+    if (!slot.team || !slot.team.length) { issues.push(`${slot.date} (${slot.session}): team is empty`); continue; }
+    for (const name of slot.team) {
+      if (!(name in checked)) {
+        const { member, problem } = await findMember(supa, name);
+        let p = problem || null;
+        if (member && !member.remind_on) p = 'has reminders turned off';
+        if (member && !p) {
+          try { await sendWithRetry(() => bot.api.getChat(member.telegram_id), `getChat ${name}`); }
+          catch (err) { p = `bot can't reach their chat (${err.message})`; }
+        }
+        checked[name] = p;
+      }
+      if (checked[name]) issues.push(`${slot.date} (${slot.session}) ${name}: ${checked[name]}`);
+    }
+  }
+
+  if (!issues.length) { console.log(`[Reminders] Health check OK for next ${HEALTH_LOOKAHEAD_DAYS} days`); return; }
+  console.warn(`[Reminders] Health check found ${issues.length} issue(s)`);
+  await sendToCc(bot, supa,
+    `🩺 <b>Roster check — next ${HEALTH_LOOKAHEAD_DAYS} days</b>\n\nThese will stop serving reminders reaching the right people:\n` +
+    issues.map(i => `  • ${escapeHtml(i)}`).join('\n') +
+    `\n\nFix them in the portal roster or members list. I'll check again tomorrow at 9am.`,
+    'health check alert');
 }
 
 // TLs who get birthday heads-up DMs (same list the bot uses for admin access)
@@ -63,7 +264,7 @@ async function ccDutyReminders(bot, sentLog) {
     const { data: cc } = await supa.from('members').select('telegram_id').ilike('name', ccName).single();
     if (!cc?.telegram_id) continue;
     try {
-      await bot.api.sendMessage(cc.telegram_id, msg, { parse_mode: 'HTML' });
+      await reliable(bot).sendMessage(cc.telegram_id, msg, { parse_mode: 'HTML' });
       console.log(`[Reminders] Sent CC digest to ${ccName}`);
     } catch (err) {
       console.warn(`[Reminders] CC digest to ${ccName} failed:`, err.message);
@@ -119,7 +320,7 @@ async function sendBirthdayReminders(bot) {
     const { data: tl } = await supa.from('members').select('telegram_id').ilike('name', tlName).single();
     if (!tl?.telegram_id) continue;
     try {
-      await bot.api.sendMessage(tl.telegram_id, msg, { parse_mode: 'HTML' });
+      await reliable(bot).sendMessage(tl.telegram_id, msg, { parse_mode: 'HTML' });
       console.log(`[Reminders] Sent birthday reminder to ${tlName}`);
     } catch (err) {
       console.warn(`[Reminders] Birthday DM to ${tlName} failed:`, err.message);
@@ -130,7 +331,7 @@ async function sendBirthdayReminders(bot) {
 
 async function sendDutyReminders(bot) {
   const supa = db.getClient();
-  if (!supa) return;
+  if (!supa) return { sent: 0, problems: [] };
 
   const today    = new Date();
   const in5Days  = new Date(today); in5Days.setDate(today.getDate() + 5);
@@ -139,31 +340,31 @@ async function sendDutyReminders(bot) {
   const fmt = (d) => d.toISOString().split('T')[0];
 
   // Get slots on both target dates
-  const { data: slots } = await supa.from('roster_slots')
+  const { data: slots, error } = await supa.from('roster_slots')
     .select('*')
     .in('date', [fmt(in5Days), fmt(in1Day)]);
+  if (error) throw new Error(`roster read failed: ${error.message}`);
 
-  // A weekend 5 days out with no roster rows means nobody will get a
-  // reminder for it (this is what silently happened for December 2026,
-  // when that month's roster was never entered). Warn the TLs instead of
-  // returning quietly.
-  await warnMissingRoster(bot, supa, in5Days, slots || []);
+  if (!slots?.length) return { sent: 0, problems: [] };
 
-  if (!slots?.length) return;
-
-  const sentLog = []; // { memberName, daysUntil, date, session } — for the CC digest below
+  const sentLog  = []; // { memberName, daysUntil, date, session } — for the CC digest below
+  const problems = []; // { memberName, daysUntil, date, session, reason } — reminders that did NOT go out
 
   for (const slot of slots) {
     const daysUntil = slot.date === fmt(in1Day) ? 1 : 5;
 
     for (const memberName of (slot.team || [])) {
-      // Look up Telegram ID for this member
-      const { data: member } = await supa.from('members')
-        .select('telegram_id, remind_on')
-        .ilike('name', memberName)
-        .single();
-
-      if (!member || !member.remind_on) continue;
+      const base = { memberName, daysUntil, date: slot.date, session: slot.session };
+      const { member, problem } = await findMember(supa, memberName);
+      if (problem) {
+        console.error(`[Reminders] Can't remind ${memberName}: ${problem}`);
+        problems.push({ ...base, reason: problem });
+        continue;
+      }
+      if (!member.remind_on) {
+        console.log(`[Reminders] ${memberName} has reminders turned off, skipped`);
+        continue;
+      }
 
       const msg = daysUntil === 1
         ? oneDayMsg(slot, memberName)
@@ -171,46 +372,31 @@ async function sendDutyReminders(bot) {
       const kb = confirmKb(slot.id);
 
       try {
-        await bot.api.sendMessage(member.telegram_id, msg, { parse_mode: 'HTML', reply_markup: kb });
+        await reliable(bot).sendMessage(member.telegram_id, msg, { parse_mode: 'HTML', reply_markup: kb });
         console.log(`[Reminders] Sent ${daysUntil}d reminder to ${memberName}`);
-        sentLog.push({ memberName, daysUntil, date: slot.date, session: slot.session });
+        sentLog.push(base);
       } catch (err) {
-        console.warn(`[Reminders] Failed to DM ${memberName}:`, err.message);
+        console.error(`[Reminders] Failed to DM ${memberName} after retries:`, err.message);
+        problems.push({ ...base, reason: err.message });
       }
 
       // Small delay to avoid Telegram rate limits
-      await new Promise(r => setTimeout(r, 200));
+      await sleep(200);
     }
   }
 
   await ccDutyReminders(bot, sentLog);
-}
 
-// DMs REMINDER_CC_NAMES when the date 5 days out is a Sat/Sun with no
-// roster_slots row. Fires once per date (only on the day it is exactly 5
-// days away), so it doesn't repeat daily.
-async function warnMissingRoster(bot, supa, targetDate, slots) {
-  const iso = targetDate.toISOString().split('T')[0];
-  const dow = new Date(iso + 'T00:00:00Z').getUTCDay();
-  if (dow !== 0 && dow !== 6) return;
-  if (slots.some(s => s.date === iso)) return;
-
-  const msg =
-    `⚠️ <b>No roster for ${iso}</b>\n\n` +
-    `That ${dow === 6 ? 'Saturday' : 'Sunday'} is 5 days away but has no entry in the roster, ` +
-    `so no serving reminders will go out for it. Add the team in the portal roster to fix this.`;
-  console.warn(`[Reminders] No roster_slots row for weekend ${iso}`);
-
-  for (const ccName of REMINDER_CC_NAMES) {
-    const { data: cc } = await supa.from('members').select('telegram_id').ilike('name', ccName).single();
-    if (!cc?.telegram_id) continue;
-    try {
-      await bot.api.sendMessage(cc.telegram_id, msg, { parse_mode: 'HTML' });
-    } catch (err) {
-      console.warn(`[Reminders] Missing-roster warning to ${ccName} failed:`, err.message);
-    }
-    await new Promise(r => setTimeout(r, 200));
+  if (problems.length) {
+    const lines = problems.map(p =>
+      `  • <b>${escapeHtml(p.memberName)}</b> — ${p.daysUntil}d reminder for ${p.date} (${p.session}): ${escapeHtml(p.reason)}`
+    ).join('\n');
+    await sendToCc(bot, supa,
+      `⚠️ <b>Duty reminders NOT delivered</b>\n\n${lines}\n\nThese people haven't been reminded. Please message them directly.`,
+      'failed-reminder alert');
   }
+
+  return { sent: sentLog.length, problems };
 }
 
 function fiveDayMsg(slot, name) {
@@ -275,7 +461,7 @@ async function postSessionSummary(bot, slotDate) {
     `👥 Logged by: ${by}\n\n` +
     `Great work team! 💪🌿`;
 
-  await bot.api.sendMessage(process.env.TELEGRAM_CHAT_ID, msg, { parse_mode: 'HTML' }).catch(() => {});
+  await reliable(bot).sendMessage(process.env.TELEGRAM_CHAT_ID, msg, { parse_mode: 'HTML' }).catch(() => {});
 }
 
 /**
@@ -347,7 +533,7 @@ async function sendCommsReminders(bot) {
       const id = await commsNotify.getTelegramIdForName(name);
       if (!id) continue;
       try {
-        await bot.api.sendMessage(id, msg, { parse_mode: 'HTML' });
+        await reliable(bot).sendMessage(id, msg, { parse_mode: 'HTML' });
         console.log(`[Reminders] Sent comms nudge (${daysOut}d) to ${name}`);
       } catch (err) {
         console.warn(`[Reminders] Comms nudge to ${name} failed:`, err.message);
@@ -364,7 +550,7 @@ async function sendCommsReminders(bot) {
     const tls = await commsNotify.getTLTelegramIds();
     for (const tl of tls) {
       try {
-        await bot.api.sendMessage(tl.telegram_id, msg, { parse_mode: 'HTML' });
+        await reliable(bot).sendMessage(tl.telegram_id, msg, { parse_mode: 'HTML' });
       } catch (err) {
         console.warn(`[Reminders] Comms approval nudge to ${tl.name} failed:`, err.message);
       }
@@ -382,7 +568,7 @@ async function sendCommsReminders(bot) {
     const tls = await commsNotify.getTLTelegramIds();
     for (const tl of tls) {
       try {
-        await bot.api.sendMessage(tl.telegram_id, msg, { parse_mode: 'HTML' });
+        await reliable(bot).sendMessage(tl.telegram_id, msg, { parse_mode: 'HTML' });
       } catch (err) {
         console.warn(`[Reminders] Comms ready-to-post nudge to ${tl.name} failed:`, err.message);
       }
@@ -434,8 +620,8 @@ async function checkScheduledCommsPosts(bot) {
       const id = await commsNotify.getTelegramIdForName(name);
       if (!id) continue;
       try {
-        if (p.image_url) await bot.api.sendPhoto(id, p.image_url, { caption: msg, parse_mode: 'HTML', reply_markup: kb });
-        else await bot.api.sendMessage(id, msg, { parse_mode: 'HTML', reply_markup: kb });
+        if (p.image_url) await reliable(bot).sendPhoto(id, p.image_url, { caption: msg, parse_mode: 'HTML', reply_markup: kb });
+        else await reliable(bot).sendMessage(id, msg, { parse_mode: 'HTML', reply_markup: kb });
         console.log(`[Reminders] Sent scheduled post-time ping for post ${p.id} to ${name}`);
       } catch (err) {
         console.warn(`[Reminders] Scheduled comms ping to ${name} failed:`, err.message);
@@ -490,7 +676,7 @@ async function sendAvailabilityReminders(bot) {
           `📅 <b>Reminder</b> — you haven't submitted your availability for <b>${row.month}</b> yet.\n\n` +
           `Scroll up to the "Unavailability Check — ${row.month}" message and tap through it when you get a chance.`;
         try {
-          await bot.api.sendMessage(id, msg, { parse_mode: 'HTML' });
+          await reliable(bot).sendMessage(id, msg, { parse_mode: 'HTML' });
           await db.markAvailabilityReminderSent(row.month, row.member_name, 'reminder1_sent_at');
           day1Sent++;
         } catch (err) {
@@ -507,7 +693,7 @@ async function sendAvailabilityReminders(bot) {
           `⏰ <b>Final call</b> — your availability for <b>${row.month}</b> was due today and we still don't have your response.\n\n` +
           `Please submit as soon as you can so the roster isn't held up. Scroll up to the "Unavailability Check — ${row.month}" message to answer.`;
         try {
-          await bot.api.sendMessage(id, msg, { parse_mode: 'HTML' });
+          await reliable(bot).sendMessage(id, msg, { parse_mode: 'HTML' });
           await db.markAvailabilityReminderSent(row.month, row.member_name, 'reminder3_sent_at');
           day3Sent++;
         } catch (err) {
@@ -526,4 +712,5 @@ async function sendAvailabilityReminders(bot) {
 module.exports = {
   startReminderCron, postSessionSummary, sendBirthdayReminders, sendDutyReminders,
   sendCommsReminders, checkScheduledCommsPosts, sendAvailabilityReminders,
+  runDailyJobs, runDutyHealthCheck, sendWithRetry,
 };
