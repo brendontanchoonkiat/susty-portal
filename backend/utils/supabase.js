@@ -161,6 +161,39 @@ async function getDutyExemptNames() {
   return (data || []).map(r => r.name.toLowerCase());
 }
 
+// Names (lowercased, plus their aliases) of members marked inactive in
+// member_roster. Per Brendon (16 Dec 2026): inactive members are never sent
+// anything by the bot — availability requests, nudges, duty reminders,
+// check-ins, alerts. An alias that is also an active member's name or alias
+// is left out so an active member is never skipped by mistake.
+async function getInactiveNames() {
+  const db = getClient();
+  if (!db) return [];
+  const { data, error } = await db.from('member_roster').select('name, aliases, is_active');
+  if (error) { console.error('[Supabase] getInactiveNames:', error.message); return []; }
+  const activeKeys = new Set();
+  for (const r of data || []) {
+    if (r.is_active === false) continue;
+    activeKeys.add(String(r.name || '').toLowerCase());
+    for (const a of r.aliases || []) activeKeys.add(String(a).toLowerCase());
+  }
+  const out = new Set();
+  for (const r of data || []) {
+    if (r.is_active !== false) continue;
+    out.add(String(r.name || '').toLowerCase());
+    for (const a of r.aliases || []) {
+      const k = String(a).toLowerCase();
+      if (!activeKeys.has(k)) out.add(k);
+    }
+  }
+  return [...out];
+}
+
+async function isInactiveName(name) {
+  if (!name) return false;
+  return (await getInactiveNames()).includes(String(name).trim().toLowerCase());
+}
+
 // `extra` merges additional columns into the upsert (added 18 Jul 2026 for
 // reminder tracking: requested_at set once at send time, submitted_at set
 // only on a real submission). PostgREST upsert only touches columns present
@@ -190,7 +223,9 @@ async function getOutstandingAvailability() {
     .is('submitted_at', null)
     .not('requested_at', 'is', null);
   if (error) { console.error('[Supabase] getOutstandingAvailability:', error.message); return []; }
-  return data || [];
+  // Inactive members never get availability nudges (Brendon, 16 Dec 2026).
+  const inactive = new Set(await getInactiveNames());
+  return (data || []).filter(r => !inactive.has(String(r.member_name || '').toLowerCase()));
 }
 
 async function markAvailabilityReminderSent(month, memberName, column) {
@@ -364,7 +399,7 @@ module.exports = {
   insertDataLog, getDataLogsForDate,
   getRecyclingStats, upsertMonthlyTotal,
   uploadImage,
-  getAllRegisteredMembers, getDutyExemptNames,
+  getAllRegisteredMembers, getDutyExemptNames, getInactiveNames, isInactiveName,
   saveAvailability, getAvailabilitySummary,
   getOutstandingAvailability, markAvailabilityReminderSent,
   getMemberRoster, updateMemberRosterStats,

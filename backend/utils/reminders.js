@@ -65,6 +65,9 @@ async function findMember(supa, name) {
   if (!data || !data.length) return { problem: 'no bot member with this name (not registered, or name spelt differently)' };
   if (data.length > 1) return { problem: 'more than one bot member has this name' };
   if (!data[0].telegram_id) return { problem: 'member has no Telegram chat ID' };
+  // Inactive members are never messaged (Brendon, 16 Dec 2026). Reported as a
+  // problem so a rostered inactive member shows up in the health check.
+  if (await db.isInactiveName(name)) return { problem: 'member is marked inactive' };
   return { member: data[0] };
 }
 
@@ -261,6 +264,7 @@ async function ccDutyReminders(bot, sentLog) {
   const msg = `📋 <b>Duty Reminder Digest</b>\n\n${lines}`;
 
   for (const ccName of REMINDER_CC_NAMES) {
+    if (await db.isInactiveName(ccName)) continue; // never message inactive members
     const { data: cc } = await supa.from('members').select('telegram_id').ilike('name', ccName).single();
     if (!cc?.telegram_id) continue;
     try {
@@ -317,6 +321,7 @@ async function sendBirthdayReminders(bot) {
   msg += `<i>Worth factoring into next month's roster.</i>`;
 
   for (const tlName of BIRTHDAY_TL_NAMES) {
+    if (await db.isInactiveName(tlName)) continue; // never message inactive members
     const { data: tl } = await supa.from('members').select('telegram_id').ilike('name', tlName).single();
     if (!tl?.telegram_id) continue;
     try {

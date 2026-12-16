@@ -44,6 +44,7 @@ async function notifyRosterAlert(message) {
   const supa = db.getClient();
   if (!supa) return;
   for (const alertName of ROSTER_ALERT_NAMES) {
+    if (await db.isInactiveName(alertName)) continue; // never message inactive members
     const { data: person } = await supa.from('members').select('telegram_id').ilike('name', alertName).single();
     if (!person?.telegram_id) continue;
     await bot.api.sendMessage(person.telegram_id, message, { parse_mode: 'HTML' })
@@ -2300,7 +2301,8 @@ bot.command('collect', async (ctx) => {
 
   // Get all registered members, minus anyone duty-exempt (active on the team
   // but never rostered — no point asking them for physical-duty unavailability)
-  const exemptNames = new Set(await db.getDutyExemptNames());
+  // Inactive members are never messaged either (Brendon, 16 Dec 2026).
+  const exemptNames = new Set([...(await db.getDutyExemptNames()), ...(await db.getInactiveNames())]);
   const members = (await db.getAllRegisteredMembers()).filter(m => !exemptNames.has((m.name || '').toLowerCase()));
   if (!members.length) return ctx.reply('⚠️ No registered members yet.');
 
@@ -2570,7 +2572,8 @@ bot.callbackQuery('collect:confirm', async (ctx) => {
 // subsequent month in turn. Month groups are sorted chronologically first so
 // "first" is always the earliest month regardless of pick order.
 async function sendAvailabilityRequest(ctx, monthGroups) {
-  const exemptNames = new Set(await db.getDutyExemptNames());
+  // Inactive members are never messaged either (Brendon, 16 Dec 2026).
+  const exemptNames = new Set([...(await db.getDutyExemptNames()), ...(await db.getInactiveNames())]);
   let members = (await db.getAllRegisteredMembers()).filter(m => !exemptNames.has((m.name || '').toLowerCase()));
 
   const testMode = await availabilityBroadcastTestMode();
@@ -3169,7 +3172,9 @@ bot.callbackQuery('admin:gpccheckin:send', async (ctx) => {
   const byMember = await getGpcRosterByMember();
   const sent = [];
   const failed = [];
+  const inactiveNames = new Set(await db.getInactiveNames());
   for (const [name, days] of Object.entries(byMember)) {
+    if (inactiveNames.has(name.toLowerCase())) { console.log('[gpccheckin] skipped inactive member', name); continue; }
     const member = await db.getMemberByName(name);
     if (!member?.telegram_id) { failed.push(name); continue; }
     try {

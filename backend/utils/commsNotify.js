@@ -54,6 +54,7 @@ async function getTLTelegramIds() {
   if (!supa) return [];
   const ids = [];
   for (const name of COMMS_NOTIFY_NAMES) {
+    if (await db.isInactiveName(name)) continue; // never message inactive members
     const { data } = await supa.from('members').select('telegram_id').ilike('name', name).single();
     if (data?.telegram_id) ids.push({ name, telegram_id: data.telegram_id });
   }
@@ -63,6 +64,7 @@ async function getTLTelegramIds() {
 async function getTelegramIdForName(name) {
   const supa = db.getClient();
   if (!supa || !name) return null;
+  if (await db.isInactiveName(name)) return null; // never message inactive members
   const { data } = await supa.from('members').select('telegram_id').ilike('name', name).single();
   return data?.telegram_id || null;
 }
